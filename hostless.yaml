@@ -1,0 +1,5 @@
+build:
+  system: docker
+  dockerfile_path: Dockerfile
+web:
+  port: 8000
