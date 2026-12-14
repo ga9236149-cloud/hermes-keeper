@@ -1,0 +1,200 @@
+name: Hermes Keeper Watchdog
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_failover_check:
+        description: 'Force backup InstaBox check via GitHub Actions even if Hostless is healthy'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keeper-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout keeper
+        uses: actions/checkout@v4
+
+      - name: Hostless keep-alive ping and backup watchdog
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          INSTABOX_MACHINE_ID: ${{ secrets.INSTABOX_MACHINE_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RECYCLE_AT_MIN: "102"
+          FORCE_RECYCLE_AT_MIN: "115"
+          FORCE_FAILOVER: ${{ inputs.force_failover_check || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          HEALTH_URL = "https://hermes-keeper.hostless.app/health"
+          STATUS_URL = "https://hermes-keeper.hostless.app/status"
+
+          def fetch_json(url: str, timeout: int = 15) -> tuple[int, dict]:
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "hermes-keeper-gha/1.0", "Accept": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  raw = resp.read().decode("utf-8", "replace")
+                  return resp.status, json.loads(raw)
+
+          def check_hostless() -> tuple[bool, str, dict]:
+              h_code = 0
+              last_err = "unknown"
+              for attempt in range(2):
+                  try:
+                      h_code, h_data = fetch_json(HEALTH_URL, timeout=15)
+                      if h_code == 200 and h_data.get("ok") is True:
+                          break
+                      last_err = f"health_not_ok_{h_code}"
+                  except urllib.error.HTTPError as exc:
+                      last_err = f"health_http_{exc.code}"
+                  except Exception as exc:  # noqa: BLE001
+                      last_err = f"health_{type(exc).__name__}"
+                  if attempt == 0:
+                      time.sleep(5)
+              else:
+                  return False, last_err, {}
+
+              try:
+                  s_code, s_data = fetch_json(STATUS_URL, timeout=15)
+              except urllib.error.HTTPError as exc:
+                  return False, f"status_http_{exc.code}", {}
+              except Exception as exc:  # noqa: BLE001
+                  return False, f"status_{type(exc).__name__}", {}
+
+              if s_code != 200 or s_data.get("ok") is not True:
+                  return False, f"status_not_ok_{s_code}", {}
+
+              ts_str = s_data.get("last_check_ts")
+              if not ts_str:
+                  return False, "no_last_check", {}
+              try:
+                  checked_at = dt.datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                  age_sec = round((dt.datetime.now(dt.timezone.utc) - checked_at).total_seconds(), 1)
+              except Exception:  # noqa: BLE001
+                  return False, "bad_last_check_ts", {}
+
+              if age_sec > 360:
+                  return False, f"stale_age_{int(age_sec)}s", {"age_sec": age_sec}
+
+              state = str(s_data.get("machine_state") or "").lower()
+              elapsed = s_data.get("elapsed_min")
+              verdict = str(s_data.get("verdict") or "UNKNOWN")
+
+              if state != "running":
+                  return False, f"state_{state or 'none'}", {"verdict": verdict, "state": state, "elapsed_min": elapsed, "age_sec": age_sec}
+              try:
+                  elapsed_f = float(elapsed)
+              except (TypeError, ValueError):
+                  return False, "elapsed_missing", {"verdict": verdict, "state": state, "age_sec": age_sec}
+
+              if elapsed_f >= 105.0:
+                  return False, f"elapsed_{round(elapsed_f, 1)}", {"verdict": verdict, "state": state, "elapsed_min": elapsed_f, "age_sec": age_sec}
+
+              return True, "ok", {
+                  "verdict": verdict,
+                  "state": state,
+                  "elapsed_min": round(elapsed_f, 2),
+                  "age_sec": age_sec,
+              }
+
+          def send_tg_alert(msg: str) -> None:
+              token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+              chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+              if not token or not chat_id:
+                  print("alert_skipped=missing_tg_config")
+                  return
+              payload = json.dumps({"chat_id": chat_id, "text": msg}).encode("utf-8")
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      print(f"alert_sent_http={resp.status}")
+              except urllib.error.HTTPError as exc:
+                  print(f"alert_failed=HTTPError:{exc.code}")
+              except Exception as exc:  # noqa: BLE001
+                  print(f"alert_failed={type(exc).__name__}")
+
+          hostless_ok, reason, hmeta = check_hostless()
+          print(
+              f"hostless_ok={hostless_ok} reason={reason} "
+              f"verdict={hmeta.get('verdict')} state={hmeta.get('state')} "
+              f"elapsed_min={hmeta.get('elapsed_min')} age_sec={hmeta.get('age_sec')}"
+          )
+
+          force_failover = str(os.environ.get("FORCE_FAILOVER", "false")).strip().lower() == "true"
+          failover_ran = False
+          failover_ok = False
+          failover_verdict = None
+          failover_state = None
+          failover_elapsed = None
+
+          if (not hostless_ok) or force_failover:
+              failover_ran = True
+              child_env = dict(os.environ)
+              child_env["KEEPER_ONCE"] = "1"
+              child_env["KEEPER_DRY_RUN"] = "0"
+              try:
+                  proc = subprocess.run(
+                      ["python3", "keeper.py"],
+                      env=child_env,
+                      capture_output=True,
+                      text=True,
+                      timeout=180,
+                      check=False,
+                  )
+                  snap = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else {}
+                  failover_ok = bool(snap.get("ok") is True and proc.returncode == 0)
+                  failover_verdict = snap.get("verdict")
+                  failover_state = snap.get("machine_state")
+                  failover_elapsed = snap.get("elapsed_min")
+                  print(
+                      f"failover_ran=True failover_ok={failover_ok} rc={proc.returncode} "
+                      f"verdict={failover_verdict} machine_state={failover_state} "
+                      f"elapsed_min={failover_elapsed} gateway_active={snap.get('gateway_active')} "
+                      f"sync_code={snap.get('sync_code')} disk_pct={snap.get('disk_pct')}"
+                  )
+              except Exception as exc:  # noqa: BLE001
+                  failover_ok = False
+                  failover_verdict = "FAILED"
+                  print(f"failover_ran=True failover_ok=False err={type(exc).__name__}")
+          else:
+              print("failover_ran=False")
+
+          if not hostless_ok:
+              utc_min = dt.datetime.now(dt.timezone.utc).minute
+              if utc_min < 15 or failover_verdict in ("RESUMED", "RECYCLED", "FAILED", None):
+                  send_tg_alert(
+                      f"[keeper-gha] Hostless watchdog issue ({reason}). "
+                      f"Backup check: verdict={failover_verdict}, state={failover_state}, elapsed_min={failover_elapsed}."
+                  )
+
+          if hostless_ok or failover_ok:
+              sys.exit(0)
+          sys.exit(1)
+          PY
