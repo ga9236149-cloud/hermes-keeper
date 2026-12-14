@@ -1,5 +1,18 @@
 build:
   system: docker
-  dockerfile_path: Dockerfile
-web:
-  port: 8000
+
+dockerfile_path: "./Dockerfile"
+working_directory: "/"
+
+scaling:
+  min_cpu: 0.01
+  max_cpu: 0.1
+  min_memory: 128
+  max_memory: 256
+  min_replicas: 1
+  max_replicas: 1
+
+health_check:
+  type: http
+  http_path: "/health"
+  interval_in_seconds: 30
