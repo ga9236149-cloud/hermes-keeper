@@ -123,9 +123,13 @@ def send_alert(key: str, text: str) -> None:
 
 def deep_health_check() -> tuple[bool, int | None, int | None]:
     res = ib_exec(
-        "gw=$(systemctl is-active hermes-gateway || true); "
-        "if [ \"$gw\" != \"active\" ]; then sudo systemctl start hermes-gateway >/dev/null 2>&1 || true; "
-        "gw=$(systemctl is-active hermes-gateway || true); fi; "
+        "ct=$(systemctl is-active claude-telegram || true); "
+        "cp=$(systemctl is-active claude-proxy || true); "
+        "if [ \"$ct\" != \"active\" ] || [ \"$cp\" != \"active\" ]; then "
+        "sudo systemctl start claude-proxy claude-telegram >/dev/null 2>&1 || true; "
+        "ct=$(systemctl is-active claude-telegram || true); "
+        "cp=$(systemctl is-active claude-proxy || true); fi; "
+        "if [ \"$ct\" = \"active\" ] && [ \"$cp\" = \"active\" ]; then gw=active; else gw=\"ct:$ct,cp:$cp\"; fi; "
         "sc=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/sync || echo 000); "
         "dp=$(df --output=pcent /data | tail -1 | tr -dc '0-9'); "
         "echo \"$gw|$sc|$dp\"",
@@ -192,7 +196,7 @@ def run_cycle(tick_num: int, dry_run: bool = False) -> dict:
             if dp is not None and dp >= 95:
                 send_alert("disk_full", f"/data disk usage at {dp}% on {MACHINE_ID}")
             if not gw_ok:
-                send_alert("gw_down", f"hermes-gateway failed to stay active on {MACHINE_ID}")
+                send_alert("gw_down", f"claude-telegram/claude-proxy failed to stay active on {MACHINE_ID}")
 
     with STATE_LOCK:
         STATUS.update(
